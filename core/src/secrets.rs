@@ -32,15 +32,20 @@ pub enum SecretKind {
     DanceBrainzDeviceKey,
     /// Studio's long-term key for remote control pairing.
     RemoteIdentityKey,
+    /// The API key a folksonic librarian allowed to fetch analysis jobs and
+    /// upload results (#13). Kept apart from the connection's credential,
+    /// which is usually a paired device that these endpoints refuse.
+    AnalysisImportKey,
 }
 
 impl SecretKind {
     /// All kinds, for deleting everything that belongs to an account.
-    pub const ALL: [SecretKind; 4] = [
+    pub const ALL: [SecretKind; 5] = [
         SecretKind::ServerApiKey,
         SecretKind::ServerDeviceKey,
         SecretKind::DanceBrainzDeviceKey,
         SecretKind::RemoteIdentityKey,
+        SecretKind::AnalysisImportKey,
     ];
 
     /// The stable attribute value. Changing it would orphan stored secrets.
@@ -50,6 +55,7 @@ impl SecretKind {
             SecretKind::ServerDeviceKey => "server-device-key",
             SecretKind::DanceBrainzDeviceKey => "dancebrainz-device-key",
             SecretKind::RemoteIdentityKey => "remote-identity-key",
+            SecretKind::AnalysisImportKey => "analysis-import-key",
         }
     }
 
@@ -61,6 +67,7 @@ impl SecretKind {
             SecretKind::ServerDeviceKey => "server device key",
             SecretKind::DanceBrainzDeviceKey => "DanceBrainz device key",
             SecretKind::RemoteIdentityKey => "remote control key",
+            SecretKind::AnalysisImportKey => "analysis import key",
         }
     }
 }
