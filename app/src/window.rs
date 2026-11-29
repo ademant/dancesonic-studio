@@ -662,9 +662,15 @@ impl Window {
         };
         let analyses = Rc::clone(self.analyses.borrow_mut().get_or_insert_with(|| {
             let weak = Rc::downgrade(self);
+            let current = Rc::downgrade(self);
             analysis_dialog::Analyses::new(
                 &self.runtime,
-                services.db,
+                services,
+                Rc::new(move || {
+                    let me = current.upgrade()?;
+                    let session = me.session.borrow();
+                    session.as_ref().map(|s| s.client.clone())
+                }),
                 Rc::new(move |text| {
                     if let Some(me) = weak.upgrade() {
                         me.status.set_text(text);

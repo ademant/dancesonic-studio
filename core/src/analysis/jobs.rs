@@ -42,7 +42,7 @@ pub const JOBS_SCHEMA: u64 = 1;
 const IMPORT_SCHEMAS: [u64; 2] = [1, 2];
 
 /// The largest job list read: a library of 100 000 tracks takes about 30 MB.
-const MAX_JOBS_FILE: u64 = 256 << 20;
+pub(crate) const MAX_JOBS_FILE: u64 = 256 << 20;
 
 /// The longest result line read back when resuming; folksonic's import has
 /// the same limit.

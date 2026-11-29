@@ -1,6 +1,7 @@
 //! "Analyse local files" (#11): runs folksentia over the local music folders
 //! and shows how far it is. Also runs a job list from folksonic against a
-//! local copy of its music folder, for its offline analysis (#12).
+//! local copy of its music folder, for its offline analysis (#12), and
+//! fetches that list and uploads the results over folksonic's API (#13).
 //!
 //! The run belongs to the window, not to the dialog: closing the dialog keeps
 //! it going, opening it again shows its progress, and closing the window stops
@@ -14,21 +15,36 @@ use std::sync::Arc;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use studio_core::analysis::jobs::{self, JobList, JobProgress, JobRun};
-use studio_core::analysis::{
-    self, AnalysisError, Folksentia, Progress, Selection, Settings, Status,
+use studio_core::analysis::api::{
+    self as server_api, AnalysisApi, ImportReport, JobQuery, UploadOptions, UploadProgress,
 };
+use studio_core::analysis::jobs::{self, JobList, JobProgress, JobRun};
+use studio_core::analysis::{self, Folksentia, Progress, Selection, Settings, Status};
 use studio_core::db::Database;
+use studio_core::secrets::{Persistence, SecretVault};
+use studio_core::subsonic::{ApiKey, SubsonicClient};
+
+use crate::Services;
+use crate::secret_service::SecretService;
 
 /// Called on the main thread when a run ended, with a line for the status
 /// bar. The window reloads the library then, so new BPMs show.
 pub(crate) type OnFinished = Rc<dyn Fn(&str)>;
+
+/// The client of the connected server, if any; asked each time the dialog
+/// looks, so it follows a new connection.
+pub(crate) type CurrentClient = Rc<dyn Fn() -> Option<SubsonicClient>>;
+
+/// What a finished run says, given the window's analyses and the outcome.
+type Finished<T> = Box<dyn FnOnce(&Rc<Analyses>, &T) -> String>;
 
 /// The analysis runs of one window: at most one at a time, of the library
 /// or of a job list.
 pub(crate) struct Analyses {
     runtime: Arc<tokio::runtime::Runtime>,
     db: Arc<Database>,
+    vault: Arc<SecretVault<SecretService>>,
+    client: CurrentClient,
     running: RefCell<Option<tokio::task::AbortHandle>>,
     /// The last progress of the running analysis.
     progress: RefCell<Option<Shown>>,
@@ -49,12 +65,40 @@ struct Shown {
 #[derive(Default)]
 struct JobSetup {
     /// The job list and what it holds, or why it cannot be used.
-    list: Option<(PathBuf, Result<JobList, String>)>,
+    list: Option<(ListSource, Result<JobList, String>)>,
     /// The local copy of folksonic's music folder.
     music: Option<PathBuf>,
     /// The result file; an existing one is continued.
     results: Option<PathBuf>,
     size_only: bool,
+    /// The result file and size-only choice a dry run last checked (#13).
+    /// Uploading needs a check of the same file first.
+    checked: Option<(PathBuf, bool)>,
+}
+
+/// Where a job list came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListSource {
+    File(PathBuf),
+    /// Fetched from the connected folksonic (#13).
+    Server(JobQuery),
+}
+
+/// The server side as the dialog last saw it (#13).
+#[derive(Clone)]
+struct ServerLook {
+    client: SubsonicClient,
+    /// The key for analysis import in the keyring, or why it could not be
+    /// read.
+    saved: Result<Option<ApiKey>, String>,
+}
+
+impl ServerLook {
+    /// The client for folksonic's analysis endpoints, when there is a key.
+    fn api(&self) -> Option<AnalysisApi> {
+        let saved = self.saved.as_ref().ok().cloned().flatten();
+        AnalysisApi::for_client(&self.client, saved)
+    }
 }
 
 impl Drop for Analyses {
@@ -90,6 +134,17 @@ struct Dialog {
     size_only: gtk::CheckButton,
     run_jobs: gtk::Button,
     import_help: gtk::Label,
+    server_state: gtk::Label,
+    key_entry: gtk::PasswordEntry,
+    save_key: gtk::Button,
+    forget_key: gtk::Button,
+    fetch_pending: gtk::Button,
+    fetch_all: gtk::Button,
+    check_upload: gtk::Button,
+    upload: gtk::Button,
+    /// Set while a key is saved or jobs are fetched.
+    busy: Cell<bool>,
+    server: RefCell<Option<ServerLook>>,
     stop: gtk::Button,
     bar: gtk::ProgressBar,
     progress: gtk::Label,
@@ -102,12 +157,15 @@ struct Dialog {
 impl Analyses {
     pub(crate) fn new(
         runtime: &Arc<tokio::runtime::Runtime>,
-        db: Arc<Database>,
+        services: Services,
+        client: CurrentClient,
         on_finished: OnFinished,
     ) -> Rc<Self> {
         Rc::new(Self {
             runtime: Arc::clone(runtime),
-            db,
+            db: services.db,
+            vault: services.vault,
+            client,
             running: RefCell::default(),
             progress: RefCell::default(),
             setup: RefCell::default(),
@@ -146,7 +204,13 @@ impl Analyses {
                 let _ = sender.try_send(progress.clone());
             },
         );
-        self.start_run(work, receiver, library_shown, finished_text);
+        self.start_run(
+            work,
+            receiver,
+            library_shown,
+            "The analysis",
+            Box::new(|_, progress| finished_text(progress)),
+        );
     }
 
     /// Runs a job list from folksonic (#12), unless a run is going on.
@@ -156,17 +220,55 @@ impl Analyses {
             // The receiver is gone only when the window is.
             let _ = sender.try_send(progress.clone());
         });
-        self.start_run(work, receiver, jobs_shown, jobs_finished_text);
+        // The result file grows: a check of it no longer holds.
+        self.setup.borrow_mut().checked = None;
+        self.start_run(
+            work,
+            receiver,
+            jobs_shown,
+            "The analysis",
+            Box::new(|_, progress| jobs_finished_text(progress)),
+        );
+    }
+
+    /// Checks (dry run) or uploads the result file to folksonic (#13),
+    /// unless a run is going on.
+    fn start_upload(self: &Rc<Self>, api: AnalysisApi, results: PathBuf, options: UploadOptions) {
+        let (sender, receiver) = async_channel::unbounded::<UploadProgress>();
+        let file = results.clone();
+        let work = async move {
+            api.upload(&file, options, move |progress| {
+                // The receiver is gone only when the window is.
+                let _ = sender.try_send(progress.clone());
+            })
+            .await
+        };
+        self.start_run(
+            work,
+            receiver,
+            upload_shown,
+            if options.dry_run {
+                "The check"
+            } else {
+                "The upload"
+            },
+            Box::new(move |me, report: &ImportReport| {
+                me.setup.borrow_mut().checked =
+                    report.dry_run.then_some((results, options.size_only));
+                report_text(report)
+            }),
+        );
     }
 
     /// Runs `work` on the runtime, shows what `receiver` reports, and tells
     /// the window when it ended.
-    fn start_run<P: 'static, T: Send + 'static>(
+    fn start_run<P: 'static, T: Send + 'static, E: std::fmt::Display + Send + 'static>(
         self: &Rc<Self>,
-        work: impl Future<Output = Result<T, AnalysisError>> + Send + 'static,
+        work: impl Future<Output = Result<T, E>> + Send + 'static,
         receiver: async_channel::Receiver<P>,
         shown: fn(&P) -> Shown,
-        finished: fn(&T) -> String,
+        what: &'static str,
+        finished: Finished<T>,
     ) {
         if self.is_running() {
             return;
@@ -190,12 +292,12 @@ impl Analyses {
             let Some(me) = weak.upgrade() else { return };
             me.running.borrow_mut().take();
             let text = match result {
-                Ok(Ok(done)) => finished(&done),
-                Ok(Err(error)) => format!("The analysis stopped: {error}"),
+                Ok(Ok(done)) => finished(&me, &done),
+                Ok(Err(error)) => format!("{what} stopped: {error}"),
                 Err(error) if error.is_cancelled() => {
-                    "The analysis was stopped. Start it again to continue.".to_owned()
+                    format!("{what} was stopped. Start it again to continue.")
                 }
-                Err(error) => format!("The analysis stopped: {error}"),
+                Err(error) => format!("{what} stopped: {error}"),
             };
             me.update_dialog();
             if let Some(dialog) = me.dialog.borrow().upgrade() {
@@ -274,16 +376,60 @@ impl Dialog {
         // Offline analysis for folksonic (#12).
         let offline_intro = gtk::Label::builder()
             .label(
-                "folksonic can have its library analysed on this computer. On the server, \
-                 export a job list with \
+                "folksonic can have its library analysed on this computer. Get the job list \
+                 from the server below, or export it there with \
                  tinysonic analysis export -c /etc/tinysonic/tinysonic.toml -all -out jobs.json \
-                 and copy it here. Studio runs it against your copy of the server's music \
+                 and open it here. Studio runs it against your copy of the server's music \
                  folder and writes results.jsonl for the server to import.",
             )
             .wrap(true)
             .xalign(0.0)
             .selectable(true)
             .build();
+        // Over folksonic's API (#13).
+        let server_state = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label"])
+            .build();
+        let key_entry = gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .hexpand(true)
+            .placeholder_text("API key allowed to import analysis")
+            .build();
+        key_entry.update_property(&[gtk::accessible::Property::Label(
+            "API key allowed to import analysis",
+        )]);
+        let save_key = gtk::Button::with_label("Save key");
+        let forget_key = gtk::Button::with_label("Forget key");
+        let key_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        key_row.append(&key_entry);
+        key_row.append(&save_key);
+        key_row.append(&forget_key);
+        let fetch_pending = gtk::Button::with_label("Get pending jobs");
+        fetch_pending.set_tooltip_text(Some(
+            "Fetch the songs folksentia has not analysed yet from folksonic",
+        ));
+        let fetch_all = gtk::Button::with_label("Get all jobs");
+        fetch_all.set_tooltip_text(Some("Fetch every song from folksonic"));
+        let fetch_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fetch_row.set_halign(gtk::Align::End);
+        fetch_row.append(&fetch_pending);
+        fetch_row.append(&fetch_all);
+        let check_upload = gtk::Button::with_label("Check upload");
+        check_upload.set_tooltip_text(Some(
+            "Send the result file to folksonic as a dry run: it reports what would change \
+             and stores nothing",
+        ));
+        let upload = gtk::Button::with_label("Upload results");
+        upload.set_tooltip_text(Some(
+            "Store the checked result file on folksonic. Check it first.",
+        ));
+        let upload_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        upload_row.set_halign(gtk::Align::End);
+        upload_row.append(&check_upload);
+        upload_row.append(&upload);
+
         let path_label = || {
             gtk::Label::builder()
                 .xalign(0.0)
@@ -374,10 +520,14 @@ impl Dialog {
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         body.append(&heading("Job list from folksonic"));
         body.append(&offline_intro);
+        body.append(&server_state);
+        body.append(&key_row);
+        body.append(&fetch_row);
         body.append(&grid);
         body.append(&size_only);
         body.append(&run_jobs);
         body.append(&import_help);
+        body.append(&upload_row);
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         body.append(&bar);
         body.append(&progress);
@@ -404,6 +554,16 @@ impl Dialog {
             size_only,
             run_jobs,
             import_help,
+            server_state,
+            key_entry,
+            save_key,
+            forget_key,
+            fetch_pending,
+            fetch_all,
+            check_upload,
+            upload,
+            busy: Cell::new(false),
+            server: RefCell::default(),
             stop,
             bar,
             progress,
@@ -451,6 +611,54 @@ impl Dialog {
         dialog.run_jobs.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.start_jobs();
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.key_entry.connect_changed(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.update_start();
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.key_entry.connect_activate(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.save_key();
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.save_key.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.save_key();
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.forget_key.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.forget_key();
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.fetch_pending.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.fetch_jobs(JobQuery::Pending);
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.fetch_all.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.fetch_jobs(JobQuery::All);
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.check_upload.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.upload(true);
+            }
+        });
+        let weak = Rc::downgrade(&dialog);
+        dialog.upload.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.upload(false);
             }
         });
         let weak = Rc::downgrade(&dialog);
@@ -526,6 +734,42 @@ impl Dialog {
             *me.look.borrow_mut() = Some(look);
             me.show_setup();
         });
+        self.look_at_server();
+    }
+
+    /// Finds the connected server and the key for analysis import (#13).
+    fn look_at_server(self: &Rc<Self>) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let Some(client) = (owner.client)() else {
+            *self.server.borrow_mut() = None;
+            self.show_server();
+            return;
+        };
+        let vault = Arc::clone(&owner.vault);
+        let server = client.server().clone();
+        self.spawn(
+            async move {
+                server_api::saved_key(&vault, &server)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |me, saved| {
+                *me.server.borrow_mut() = Some(ServerLook { client, saved });
+                me.show_server();
+            },
+        );
+    }
+
+    /// Says which key the server calls use.
+    fn show_server(&self) {
+        let session_only = self.owner.upgrade().is_some_and(|owner| {
+            matches!(owner.vault.persistence(), Persistence::SessionOnly { .. })
+        });
+        let text = server_text(self.server.borrow().as_ref(), session_only);
+        self.server_state.set_text(&text);
+        self.update_start();
     }
 
     fn show_look(&self, look: &Look) {
@@ -563,6 +807,136 @@ impl Dialog {
         self.start.set_sensitive(ready && !running);
         self.run_jobs.set_sensitive(ready && jobs_ready && !running);
         self.stop.set_sensitive(running);
+
+        let server = self.server.borrow();
+        let connected = server.is_some();
+        let has_api = server.as_ref().is_some_and(|s| s.api().is_some());
+        let saved = server
+            .as_ref()
+            .is_some_and(|s| matches!(s.saved, Ok(Some(_))));
+        let idle = !running && !self.busy.get();
+        let typed = !self.key_entry.text().trim().is_empty();
+        self.key_entry.set_sensitive(connected && !self.busy.get());
+        self.save_key
+            .set_sensitive(connected && typed && !self.busy.get());
+        self.forget_key.set_sensitive(saved && !self.busy.get());
+        self.fetch_pending.set_sensitive(has_api && idle);
+        self.fetch_all.set_sensitive(has_api && idle);
+        let results = setup.results.clone();
+        self.check_upload
+            .set_sensitive(has_api && idle && results.is_some());
+        let checked =
+            results.is_some_and(|r| setup.checked.as_ref() == Some(&(r, setup.size_only)));
+        self.upload.set_sensitive(has_api && idle && checked);
+    }
+
+    /// Keeps the typed key in the keyring as the key for analysis import.
+    fn save_key(self: &Rc<Self>) {
+        let (Some(owner), Some(look)) = (self.owner.upgrade(), self.server.borrow().clone()) else {
+            return;
+        };
+        let typed = self.key_entry.text().trim().to_owned();
+        let key = match ApiKey::new(typed) {
+            Ok(key) => key,
+            Err(error) => {
+                self.server_state
+                    .set_text(&format!("This key cannot be used: {error}."));
+                return;
+            }
+        };
+        self.key_entry.set_text("");
+        self.busy.set(true);
+        self.update_start();
+        let vault = Arc::clone(&owner.vault);
+        let server = look.client.server().clone();
+        self.spawn(
+            async move {
+                server_api::save_key(&vault, &server, &key)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |me, result| {
+                me.busy.set(false);
+                if let Err(error) = result {
+                    me.server_state
+                        .set_text(&format!("The key could not be saved: {error}"));
+                    me.update_start();
+                    return;
+                }
+                me.look_at_server();
+            },
+        );
+    }
+
+    /// Removes the key for analysis import from the keyring.
+    fn forget_key(self: &Rc<Self>) {
+        let (Some(owner), Some(look)) = (self.owner.upgrade(), self.server.borrow().clone()) else {
+            return;
+        };
+        self.busy.set(true);
+        self.update_start();
+        let vault = Arc::clone(&owner.vault);
+        let server = look.client.server().clone();
+        self.spawn(
+            async move {
+                server_api::forget_key(&vault, &server)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |me, result| {
+                me.busy.set(false);
+                if let Err(error) = result {
+                    me.server_state
+                        .set_text(&format!("The key could not be removed: {error}"));
+                    me.update_start();
+                    return;
+                }
+                me.look_at_server();
+            },
+        );
+    }
+
+    /// Fetches a job list from folksonic. A result file in Studio's data
+    /// folder is offered when none is chosen.
+    fn fetch_jobs(self: &Rc<Self>, query: JobQuery) {
+        let Some(api) = self.server.borrow().as_ref().and_then(ServerLook::api) else {
+            return;
+        };
+        self.busy.set(true);
+        self.jobs_file.set_text("Fetching from folksonic…");
+        self.update_start();
+        self.spawn(
+            async move { api.jobs(query).await.map_err(|e| e.to_string()) },
+            move |me, list| {
+                me.busy.set(false);
+                if let Some(owner) = me.owner.upgrade() {
+                    let mut setup = owner.setup.borrow_mut();
+                    if setup.results.is_none() {
+                        setup.results = Some(default_results());
+                    }
+                    setup.list = Some((ListSource::Server(query), list));
+                }
+                me.show_setup();
+            },
+        );
+    }
+
+    /// Checks (dry run) or uploads the result file.
+    fn upload(self: &Rc<Self>, dry_run: bool) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let Some(api) = self.server.borrow().as_ref().and_then(ServerLook::api) else {
+            return;
+        };
+        let (results, size_only) = {
+            let setup = owner.setup.borrow();
+            let Some(results) = setup.results.clone() else {
+                return;
+            };
+            (results, setup.size_only)
+        };
+        owner.start_upload(api, results, UploadOptions { dry_run, size_only });
     }
 
     /// Shows the job list run as it is set up.
@@ -574,8 +948,8 @@ impl Dialog {
             let setup = owner.setup.borrow();
             self.jobs_file.set_text(&match &setup.list {
                 None => "None yet".to_owned(),
-                Some((path, Ok(list))) => list_text(path, list),
-                Some((path, Err(error))) => format!("{}: {error}", path.display()),
+                Some((source, Ok(list))) => list_text(source, list),
+                Some((source, Err(error))) => format!("{}: {error}", source_name(source)),
             });
             let shown = |path: &Option<PathBuf>| {
                 path.as_ref()
@@ -688,7 +1062,7 @@ impl Dialog {
                             if setup.results.is_none() {
                                 setup.results = path.parent().map(|dir| dir.join("results.jsonl"));
                             }
-                            setup.list = Some((path, list));
+                            setup.list = Some((ListSource::File(path), list));
                         }
                         me.show_setup();
                     },
@@ -886,12 +1260,53 @@ fn jobs_shown(progress: &JobProgress) -> Shown {
     }
 }
 
+/// Where Studio keeps the results of a job list fetched from folksonic,
+/// unless another file is chosen: its own data folder.
+fn default_results() -> PathBuf {
+    glib::user_data_dir()
+        .join("dancesonic-studio")
+        .join("analysis-results.jsonl")
+}
+
+/// The name of a job list's source.
+fn source_name(source: &ListSource) -> String {
+    match source {
+        ListSource::File(path) => path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        ListSource::Server(JobQuery::Pending) => "Pending jobs from folksonic".to_owned(),
+        ListSource::Server(JobQuery::All) => "All jobs from folksonic".to_owned(),
+    }
+}
+
+/// Which key the calls to folksonic use, or why there is none.
+fn server_text(server: Option<&ServerLook>, session_only: bool) -> String {
+    let Some(server) = server else {
+        return "Not connected to a server. Connect to folksonic to get the job list and \
+                upload the results over its API."
+            .to_owned();
+    };
+    match &server.saved {
+        Err(error) => format!("The keyring could not be read: {error}"),
+        Ok(Some(_)) if session_only => "Uses the key for analysis import entered here. \
+             There is no keyring, so it is kept until Studio closes."
+            .to_owned(),
+        Ok(Some(_)) => "Uses the key for analysis import saved in the keyring.".to_owned(),
+        Ok(None) if server.api().is_some() => "Uses the API key of the connection. If folksonic \
+             refuses it, allow analysis import for it on folksonic's account page, or enter \
+             the key that has it."
+            .to_owned(),
+        Ok(None) => "Studio is paired with folksonic as a device, which the analysis API does \
+             not accept. On folksonic's account page, create an API key, allow analysis \
+             import for it, and enter it here."
+            .to_owned(),
+    }
+}
+
 /// A job list as the dialog lists it.
-fn list_text(path: &std::path::Path, list: &JobList) -> String {
-    let name = path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
+fn list_text(source: &ListSource, list: &JobList) -> String {
+    let name = source_name(source);
     match &list.created {
         Some(created) => format!("{name}: {} tracks, exported {created}", list.jobs.len()),
         None => format!("{name}: {} tracks", list.jobs.len()),
@@ -909,8 +1324,89 @@ fn import_text(results: Option<&std::ffi::OsStr>, size_only: bool) -> String {
         "Then copy {file} to the server, check it, and store it:\n\
          tinysonic analysis import -c /etc/tinysonic/tinysonic.toml -dry-run{flag} {file}\n\
          tinysonic analysis import -c /etc/tinysonic/tinysonic.toml{flag} {file}\n\
-         The check stores nothing. A stopped run continues the same result file."
+         The check stores nothing. A stopped run continues the same result file.\n\
+         Or, connected to folksonic, check and upload it here."
     )
+}
+
+fn upload_shown(progress: &UploadProgress) -> Shown {
+    let fraction = if progress.total_bytes == 0 {
+        1.0
+    } else {
+        progress.read_bytes as f64 / progress.total_bytes as f64
+    };
+    Shown {
+        fraction,
+        text: format!(
+            "Sending to folksonic: {} lines in {} batches so far",
+            progress.lines, progress.batches
+        ),
+    }
+}
+
+/// Entries of a report shown, the rest counted.
+const ENTRIES_SHOWN: usize = 5;
+
+/// What a check or an upload found.
+fn report_text(report: &ImportReport) -> String {
+    let (title, stored) = if report.dry_run {
+        ("Check", "would be stored")
+    } else {
+        ("Upload", "stored")
+    };
+    let mut text = format!(
+        "{title}: {} lines in {} batches; {} {stored} ({} change a value, {} failed runs)",
+        report.lines, report.batches, report.applied, report.changed, report.failed
+    );
+    let skipped = report.skipped_total();
+    if skipped > 0 {
+        let reasons: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(reason, count)| format!("{count} {}", reason.replace('_', " ")))
+            .collect();
+        text.push_str(&format!(", {skipped} skipped ({})", reasons.join(", ")));
+    }
+    if report.rejected > 0 {
+        text.push_str(&format!(", {} not result lines", report.rejected));
+    }
+    text.push('.');
+    if report.not_sent > 0 {
+        text.push_str(&format!(
+            " {} lines were not sent: too long, or half-written by a stopped run.",
+            report.not_sent
+        ));
+    }
+    for entry in report.entries.iter().take(ENTRIES_SHOWN) {
+        let line = entry
+            .line
+            .map_or_else(|| "A line".to_owned(), |n| format!("Line {n}"));
+        let song = entry
+            .song_id
+            .as_ref()
+            .map_or_else(String::new, |id| format!(" ({id})"));
+        let message = entry
+            .message
+            .as_ref()
+            .map_or_else(String::new, |m| format!(": {m}"));
+        text.push_str(&format!(
+            "\n{line}{song}: {} {}{message}",
+            entry.status,
+            entry.reason.replace('_', " ")
+        ));
+    }
+    let more = report
+        .entry_count
+        .saturating_sub(ENTRIES_SHOWN.min(report.entries.len()) as u64);
+    if more > 0 {
+        text.push_str(&format!("\n…and {more} more."));
+    }
+    text.push_str(if report.dry_run {
+        "\nNothing was stored. Upload the results to store them."
+    } else {
+        "\nThe new values show after the next sync."
+    });
+    text
 }
 
 fn jobs_progress_text(progress: &JobProgress) -> String {
@@ -1081,9 +1577,15 @@ esac
         parent.present();
         let finished = Rc::new(RefCell::new(String::new()));
         let seen = Rc::clone(&finished);
+        let connected: Rc<RefCell<Option<SubsonicClient>>> = Rc::default();
+        let current = Rc::clone(&connected);
         let analyses = Analyses::new(
             &runtime,
-            Arc::clone(&db),
+            Services {
+                vault: Arc::new(SecretVault::<SecretService>::session_only("ui check")),
+                db: Arc::clone(&db),
+            },
+            Rc::new(move || current.borrow().clone()),
             Rc::new(move |text| *seen.borrow_mut() = text.to_owned()),
         );
         analyses.present(&parent);
@@ -1160,7 +1662,7 @@ esac
         {
             let read = jobs::load(&jobs_path).expect("list");
             let mut setup = analyses.setup.borrow_mut();
-            setup.list = Some((jobs_path.clone(), Ok(read)));
+            setup.list = Some((ListSource::File(jobs_path.clone()), Ok(read)));
             setup.results = Some(base.join("results.jsonl"));
         }
         dialog.show_setup();
@@ -1188,6 +1690,110 @@ esac
             dialog.window.upcast_ref(),
             &shots.join("analysis-4-jobs.png"),
         );
+
+        // The same over folksonic's API (#13), with a paired device as the
+        // connection, so the key for analysis import is needed.
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        assert!(dialog.server_state.text().starts_with("Not connected"));
+        assert!(!dialog.fetch_pending.is_sensitive());
+        let mock = runtime.block_on(MockServer::start());
+        runtime.block_on(
+            Mock::given(method("GET"))
+                .and(path("/api/analysis/jobs"))
+                .and(query_param("pending", "1"))
+                .and(header("X-Api-Key", "tsk_import"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&list))
+                .expect(1)
+                .mount(&mock),
+        );
+        for (dry_run, applied) in [(true, 2), (false, 2)] {
+            let mut answer = Mock::given(method("POST"))
+                .and(path("/api/analysis/results"))
+                .and(header("X-Api-Key", "tsk_import"))
+                .and(header("Content-Encoding", "gzip"));
+            if dry_run {
+                answer = answer.and(query_param("dryRun", "1"));
+            } else {
+                answer = answer.and(wiremock::matchers::query_param_is_missing("dryRun"));
+            }
+            runtime.block_on(
+                answer
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "dryRun": dry_run, "lines": 3, "applied": applied, "changed": 1,
+                        "unchanged": 1, "failed": 1, "rejected": 0,
+                        "skipped": {"missing": 1},
+                        "entries": [{"line": 3, "songId": "so-x", "status": "skipped",
+                                     "reason": "missing"}],
+                        "changedSongs": [{"songId": "so-a good.flac", "features": ["bpm"]}],
+                    })))
+                    .expect(1)
+                    .mount(&mock),
+            );
+        }
+        let url = studio_core::connection::ServerUrl::parse(
+            &mock.uri(),
+            studio_core::connection::HttpPolicy::ALLOW_PRIVATE_HTTP,
+        )
+        .expect("url");
+        let http = studio_core::http::client(&studio_core::http::HttpSettings {
+            policy: studio_core::connection::HttpPolicy::ALLOW_PRIVATE_HTTP,
+            pinned_certificate_pem: None,
+        })
+        .expect("http");
+        let device = studio_core::dpop::DeviceKey::generate().expect("device");
+        *connected.borrow_mut() = Some(SubsonicClient::new(
+            http,
+            url,
+            studio_core::subsonic::Auth::Device(device),
+        ));
+        dialog.refresh();
+        pump_until(3000, || dialog.server_state.text().contains("paired"));
+        assert!(dialog.server_state.text().contains("as a device"));
+        assert!(!dialog.fetch_pending.is_sensitive());
+        dialog.key_entry.set_text("tsk_import");
+        assert!(dialog.save_key.is_sensitive());
+        dialog.save_key.emit_clicked();
+        pump_until(3000, || dialog.fetch_pending.is_sensitive());
+        assert!(dialog.server_state.text().contains("entered here"));
+        assert!(dialog.forget_key.is_sensitive());
+        assert_eq!(dialog.key_entry.text(), "");
+
+        dialog.fetch_pending.emit_clicked();
+        pump_until(5000, || dialog.jobs_file.text().starts_with("Pending"));
+        assert_eq!(
+            dialog.jobs_file.text(),
+            "Pending jobs from folksonic: 3 tracks, exported 2026-11-13T10:00:00Z"
+        );
+        assert!(dialog.check_upload.is_sensitive());
+        assert!(!dialog.upload.is_sensitive(), "check first");
+        finished.borrow_mut().clear();
+        dialog.check_upload.emit_clicked();
+        pump_until(10000, || !finished.borrow().is_empty());
+        assert!(finished.borrow().starts_with("Check: 3 lines in 1 batches"));
+        assert!(dialog.upload.is_sensitive());
+        save(
+            dialog.window.upcast_ref(),
+            &shots.join("analysis-5-checked.png"),
+        );
+        finished.borrow_mut().clear();
+        dialog.upload.emit_clicked();
+        pump_until(10000, || !finished.borrow().is_empty());
+        assert!(
+            finished
+                .borrow()
+                .starts_with("Upload: 3 lines in 1 batches; 2 stored")
+        );
+        assert!(
+            !dialog.upload.is_sensitive(),
+            "a new upload needs a new check"
+        );
+        save(
+            dialog.window.upcast_ref(),
+            &shots.join("analysis-6-uploaded.png"),
+        );
+        // Every mock was called exactly once.
+        runtime.block_on(mock.verify());
     }
 
     #[test]
@@ -1251,6 +1857,42 @@ esac
             jobs_finished_text(&JobProgress { total: 0, ..jobs }),
             "Job list: all 10 jobs are in the result file. Import it on the server."
         );
+        let mut report = ImportReport {
+            dry_run: true,
+            batches: 2,
+            lines: 10,
+            applied: 7,
+            changed: 3,
+            unchanged: 4,
+            failed: 1,
+            rejected: 1,
+            changed_songs: 3,
+            not_sent: 1,
+            entry_count: 8,
+            ..ImportReport::default()
+        };
+        report.skipped.insert("stale".to_owned(), 1);
+        report.skipped.insert("missing".to_owned(), 1);
+        report.entries = (1..=7)
+            .map(|n| server_api::ImportEntry {
+                line: (n != 2).then_some(n),
+                song_id: (n == 1).then(|| "so-1".to_owned()),
+                status: "skipped".to_owned(),
+                reason: "tool_error".to_owned(),
+                message: (n == 1).then(|| "no audio".to_owned()),
+            })
+            .collect();
+        let text = report_text(&report);
+        assert!(text.starts_with(
+            "Check: 10 lines in 2 batches; 7 would be stored (3 change a value, 1 failed runs), \
+             2 skipped (1 missing, 1 stale), 1 not result lines. 1 lines were not sent"
+        ));
+        assert!(text.contains("\nLine 1 (so-1): skipped tool error: no audio\nA line: skipped"));
+        assert!(text.contains("\n…and 3 more.\nNothing was stored."));
+        report.dry_run = false;
+        assert!(report_text(&report).ends_with("The new values show after the next sync."));
+        assert!(report_text(&report).contains("7 stored"));
+
         let help = import_text(Some(std::ffi::OsStr::new("out.jsonl")), true);
         assert!(help.contains(
             "tinysonic analysis import -c /etc/tinysonic/tinysonic.toml -dry-run -size-only out.jsonl"

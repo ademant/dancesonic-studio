@@ -1,5 +1,6 @@
 //! Analysis of local files with folksentia (#11), and of folksonic's job
-//! lists for its offline analysis ([`jobs`], #12).
+//! lists for its offline analysis ([`jobs`], #12), fetched and returned over
+//! folksonic's API ([`api`], #13).
 //!
 //! folksentia runs as a separate program ([`Folksentia`]), one process per
 //! file, a few at a time ([`analyse_library`]). Each result is stored with the
@@ -27,6 +28,7 @@ use tokio::task::JoinSet;
 use crate::db::{Database, DbError};
 use crate::local_library;
 
+pub mod api;
 pub mod folksentia;
 pub mod jobs;
 pub mod output;
